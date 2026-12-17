@@ -260,8 +260,8 @@ void write_traceunit_line(FILE *fp, const Simulator *sim, int cycle);
 /* [A] scoreboard.c - the engine                                          */
 /* ====================================================================== */
 
-/* Build the units[] array from cfg, set Fi = i, copy memory, find the
- * trace unit id. Returns 0 on success.                                   */
+/* Build the units[] array from cfg, set regs[i] = (float)i, copy memory,
+ * find the trace unit id. Returns 0 on success.                          */
 int  sim_init(Simulator *sim, const Config *cfg, const uint32_t mem[MEM_SIZE]);
 
 /* Simulate one clock cycle (sim->cycle). Returns 1 while the program is
