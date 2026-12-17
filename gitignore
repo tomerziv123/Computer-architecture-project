@@ -1,0 +1,11 @@
+# Visual Studio build output and per-user files
+.vs/
+x64/
+x86/
+Debug/
+Release/
+*.user
+*.suo
+
+# local test outputs
+tests/**/*_out.txt
