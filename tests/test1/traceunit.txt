@@ -6,7 +6,3 @@
 15 ADD0 F6 F8 F2 - - No No
 16 ADD0 F6 F8 F2 - - No No
 17 ADD0 F6 F8 F2 - - No No
-18 ADD0 F6 F8 F2 - - No No
-19 ADD0 F6 F8 F2 - - No No
-20 ADD0 F6 F8 F2 - - No No
-21 ADD0 F6 F8 F2 - - No No
