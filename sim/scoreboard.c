@@ -1,414 +1,401 @@
 /*
- * scoreboard.c - The Scoreboard pipeline engine                 [Partner A]
+ * scoreboard.c
+ * The scoreboard algorithm: Fetch, Issue, Read Operands, Execute, Write Result.
  *
- * Implements sim_init(), sim_step() and sim_run() declared in sim.h.
- *
- * Every clock cycle:
- *   1. print the traced unit's state at the START of the cycle (traceunit)
- *   2. next = cur
- *   3. run the stages. Each stage DECIDES by reading `cur` and WRITES its
- *      changes into `next`, so the order of the stages does not change
- *      the decisions - a change made in cycle t is seen only in cycle t+1.
- *   4. cur = next, cycle++
- *
- * Stage order (only matters for the writes into `next`):
- *   fetch -> issue -> read operands -> write result
- * Write result runs last so that its broadcast (clearing Qj/Qk and setting
- * Rj/Rk) also reaches a unit issued in this same cycle.
- * There is no separate "execute" stage: when operands are read we compute
- * the result and the last execution cycle (exec_end) right away, and the
- * unit simply waits until cycle > exec_end before writing its result.
+ * Every stage looks at sim->now (the state at the beginning of the cycle)
+ * and writes its changes to sim->next (the state of the next cycle).
  */
 
 #include "sim.h"
-#include <string.h>
 
-/* Safety net against an endless loop caused by a bug. */
-#define MAX_CYCLES 100000000
+/* ---------------- Initialization ---------------- */
 
-/* ---------------------------------------------------------------------- */
-/* Small helpers                                                          */
-/* ---------------------------------------------------------------------- */
-
-/* Return a unit to the "not busy" state, keeping its identity. */
-static void reset_unit(Unit *u)
+/* Prepares the simulator for cycle 0.
+   The config and the memory were already read from the files. */
+void init_simulator(Simulator *sim)
 {
-    UnitType type = u->type;
-    int index = u->index;
+    /* The order here is the same as the opcode numbers */
+    const char *type_names[NUM_UNIT_TYPES] = {"LD", "ST", "ADD", "SUB", "MUL", "DIV"};
+    State *now = &sim->now;
 
-    memset(u, 0, sizeof(*u));
-    u->type     = type;
-    u->index    = index;
-    u->busy     = 0;
-    u->stage    = STAGE_IDLE;
-    u->Fi = u->Fj = u->Fk = NONE;
-    u->Qj = u->Qk = NONE;
-    u->Rj = u->Rk = 0;
-    u->log_id   = NONE;
-    u->addr     = NONE;
-    u->exec_end = NONE;
+    /* Create all the units: LD0, LD1, ..., ST0, ST1, ..., ADD0, ... */
+    sim->num_units = 0;
+    for (int type = 0; type < NUM_UNIT_TYPES; type++) {
+        for (int i = 0; i < sim->config.num_units[type]; i++) {
+            Unit *unit = &now->units[sim->num_units];
+
+            sprintf(unit->name, "%s%d", type_names[type], i);
+            unit->type = type;
+            unit->busy = false;
+            sim->num_units++;
+        }
+    }
+
+    /* F0 = 0.0, F1 = 1.0, F2 = 2.0 ... */
+    for (int i = 0; i < NUM_REGISTERS; i++) {
+        now->registers[i] = (float)i;
+        now->reg_status[i] = NONE;
+    }
+
+    now->queue_count = 0;
+    now->pc = 0;
+    now->fetch_done = false;
+    now->issue_done = false;
+
+    sim->cycle = 0;
+    sim->trace_count = 0;
 }
 
-/* Is any unit still busy? */
-static int any_unit_busy(const Simulator *sim, const ProcState *s)
+/* ---------------- Fetch ---------------- */
+
+/* Reads one instruction from the memory into the queue, if there is room */
+static void fetch(Simulator *sim)
 {
-    for (int i = 0; i < sim->num_units; i++)
-        if (s->units[i].busy)
-            return 1;
-    return 0;
+    State *now = &sim->now;
+    State *next = &sim->next;
+    Instruction inst;
+
+    if (now->fetch_done || now->queue_count == QUEUE_SIZE) {
+        return;
+    }
+
+    inst = decode_instruction(now->memory[now->pc], now->pc);
+
+    next->queue[next->queue_count] = inst;
+    next->queue_count++;
+    next->pc = now->pc + 1;
+
+    /* Stop after HALT, or if we got to the end of the memory */
+    if (inst.opcode == OP_HALT || next->pc == MEMORY_SIZE) {
+        next->fetch_done = true;
+    }
 }
 
-/* Lowest-index free unit of the given type in `s`, or NONE. Units of one
- * type are stored consecutively in units[], ordered by index. */
-static int find_free_unit(const Simulator *sim, const ProcState *s, UnitType type)
+/* ---------------- Issue ---------------- */
+
+/* Returns the first free unit of this type, or NONE if all of them are busy */
+static int find_free_unit(const Simulator *sim, int type)
 {
-    for (int i = 0; i < sim->num_units; i++)
-        if (s->units[i].type == type && !s->units[i].busy)
+    for (int i = 0; i < sim->num_units; i++) {
+        if (sim->now.units[i].type == type && !sim->now.units[i].busy) {
             return i;
+        }
+    }
     return NONE;
 }
 
-/* ---------------------------------------------------------------------- */
-/* Initialization                                                         */
-/* ---------------------------------------------------------------------- */
-
-int sim_init(Simulator *sim, const Config *cfg, const uint32_t mem[MEM_SIZE])
+/* Returns the unit that is going to write this register, or NONE */
+static int find_writing_unit(const Simulator *sim, int reg)
 {
-    ProcState *s = &sim->cur;
-    char name[UNIT_NAME_LEN];
-
-    memset(sim, 0, sizeof(*sim));
-    sim->cfg = *cfg;
-
-    /* Build the flat units[] array: ADD0..ADDn, SUB0.., MUL.., DIV.., LD.., ST.. */
-    sim->num_units = 0;
-    for (int t = 0; t < NUM_UNIT_TYPES; t++) {
-        if (cfg->nr_units[t] < 0 || cfg->nr_units[t] > MAX_UNITS_PER_TYPE) {
-            fprintf(stderr, "Error: bad number of %s units (%d)\n",
-                    unit_type_name((UnitType)t), cfg->nr_units[t]);
-            return 1;
-        }
-        for (int i = 0; i < cfg->nr_units[t]; i++) {
-            Unit *u = &s->units[sim->num_units++];
-            u->type  = (UnitType)t;
-            u->index = i;
-            reset_unit(u);
-        }
+    if (reg == NONE) {
+        return NONE;
     }
-
-    /* Registers: F[i] = i, nobody is going to write them yet. */
-    for (int r = 0; r < NUM_REGS; r++) {
-        s->regs[r] = (float)r;
-        s->reg_result[r] = NONE;
-    }
-
-    memcpy(s->mem, mem, sizeof(s->mem));
-
-    s->iq.head = 0;
-    s->iq.count = 0;
-    s->fetch_pc = 0;
-    s->fetch_stopped = 0;
-    s->halt_reached = 0;
-
-    /* Find the unit named in cfg (e.g. "ADD0") for traceunit. */
-    sim->trace_unit_id = NONE;
-    for (int i = 0; i < sim->num_units; i++) {
-        unit_name(&s->units[i], name);
-        if (strcmp(name, cfg->trace_unit) == 0) {
-            sim->trace_unit_id = i;
-            break;
-        }
-    }
-
-    sim->log_count = 0;
-    sim->cycle = 0;
-    sim->next = sim->cur;
-    return 0;
+    return sim->now.reg_status[reg];
 }
 
-/* ---------------------------------------------------------------------- */
-/* Stage 1: Fetch - up to one instruction per cycle into the queue        */
-/* ---------------------------------------------------------------------- */
-
-static void stage_fetch(Simulator *sim)
+/* Removes the first instruction and moves all the others one place forward */
+static void remove_from_queue(State *state)
 {
-    const ProcState *cur = &sim->cur;
-    ProcState *nxt = &sim->next;
-
-    if (cur->fetch_stopped || cur->iq.count >= IQ_SIZE)
-        return;
-
-    int pc = cur->fetch_pc;
-    Instruction inst = decode_instruction(cur->mem[pc], pc);
-
-    /* push at the tail of the queue in `next` */
-    int tail = (nxt->iq.head + nxt->iq.count) % IQ_SIZE;
-    nxt->iq.entries[tail] = inst;
-    nxt->iq.count++;
-
-    nxt->fetch_pc = pc + 1;
-    if (inst.opcode == OP_HALT || nxt->fetch_pc >= MEM_SIZE)
-        nxt->fetch_stopped = 1;
+    for (int i = 1; i < state->queue_count; i++) {
+        state->queue[i - 1] = state->queue[i];
+    }
+    state->queue_count--;
 }
 
-/* ---------------------------------------------------------------------- */
-/* Stage 2: Issue - in order, at most one instruction per cycle           */
-/*   stalls on: structural hazard (no free unit) or WAW hazard            */
-/* ---------------------------------------------------------------------- */
-
-static void stage_issue(Simulator *sim)
+/* Moves the first instruction in the queue into a free unit.
+   Waits if there is no free unit (structural hazard) or if another unit is
+   going to write the same destination register (WAW hazard). */
+static void issue(Simulator *sim)
 {
-    const ProcState *cur = &sim->cur;
-    ProcState *nxt = &sim->next;
+    State *now = &sim->now;
+    State *next = &sim->next;
+    Instruction inst;
+    Unit *unit;
+    InstTrace *trace;
+    int unit_index;
+    int Fi, Fj, Fk;
 
-    if (cur->halt_reached || cur->iq.count == 0)
+    if (now->issue_done || now->queue_count == 0) {
         return;
+    }
+    inst = now->queue[0];
 
-    Instruction inst = cur->iq.entries[cur->iq.head];
-
-    /* HALT: stop issuing. HALT is not logged and uses no unit. */
+    /* HALT doesn't enter a unit, it only stops the issue */
     if (inst.opcode == OP_HALT) {
-        nxt->halt_reached = 1;
+        next->issue_done = true;
         return;
     }
 
-    UnitType type = opcode_to_unit_type(inst.opcode);
-    if (type == NUM_UNIT_TYPES) {
-        fprintf(stderr, "Warning: unknown opcode %d at pc %d - treated as HALT\n",
-                inst.opcode, inst.pc);
-        nxt->halt_reached = 1;
+    /* These two cases should not happen in a legal test. We stop the issue,
+       because otherwise the simulator would never finish. */
+    if (inst.opcode > OP_HALT) {
+        printf("Error: unknown opcode %d in pc %d\n", inst.opcode, inst.pc);
+        next->issue_done = true;
+        return;
+    }
+    if (sim->config.num_units[inst.opcode] == 0) {
+        printf("Error: there is no unit for the instruction in pc %d\n", inst.pc);
+        next->issue_done = true;
         return;
     }
 
-    /* cfg has 0 units of this type: the instruction can never issue.
-     * Report it and stop issuing instead of looping forever. */
-    if (sim->cfg.nr_units[type] == 0) {
-        fprintf(stderr, "Error: pc %d needs a %s unit but cfg has none - "
-                "stopping issue\n", inst.pc, unit_type_name(type));
-        nxt->halt_reached = 1;
-        return;
+    /* Find which registers this instruction uses */
+    if (inst.opcode == OP_LD) {
+        Fi = inst.dst;          /* F[dst] = MEM[imm] */
+        Fj = NONE;
+        Fk = NONE;
     }
-
-    /* Register fields by opcode: DST->Fi, SRC0->Fj, SRC1->Fk */
-    int Fi = NONE, Fj = NONE, Fk = NONE;
-    switch (inst.opcode) {
-    case OP_LD:  Fi = inst.dst;                                  break;
-    case OP_ST:                              Fk = inst.src1;     break;
-    default:     Fi = inst.dst; Fj = inst.src0; Fk = inst.src1;  break;
+    else if (inst.opcode == OP_ST) {
+        Fi = NONE;              /* MEM[imm] = F[src1] */
+        Fj = NONE;
+        Fk = inst.src1;
+    }
+    else {
+        Fi = inst.dst;          /* F[dst] = F[src0] op F[src1] */
+        Fj = inst.src0;
+        Fk = inst.src1;
     }
 
     /* Structural hazard */
-    int id = find_free_unit(sim, cur, type);
-    if (id == NONE)
+    unit_index = find_free_unit(sim, inst.opcode);
+    if (unit_index == NONE) {
         return;
+    }
 
-    /* WAW hazard: an earlier instruction will still write Fi */
-    if (Fi != NONE && cur->reg_result[Fi] != NONE)
+    /* WAW hazard */
+    if (find_writing_unit(sim, Fi) != NONE) {
         return;
+    }
 
-    /* --- issue into `next` --- */
-    Unit *u = &nxt->units[id];
-    u->busy   = 1;
-    u->op     = inst.opcode;
-    u->stage  = STAGE_WAIT_OPERANDS;
-    u->Fi = Fi;
-    u->Fj = Fj;
-    u->Fk = Fk;
-    /* Q = who will produce the source (read from cur, BEFORE we mark Fi,
-     * so e.g. ADD F1,F1,F2 waits on the previous writer of F1, not itself) */
-    u->Qj = (Fj != NONE) ? cur->reg_result[Fj] : NONE;
-    u->Qk = (Fk != NONE) ? cur->reg_result[Fk] : NONE;
-    u->Rj = (u->Qj == NONE);   /* unused source counts as ready */
-    u->Rk = (u->Qk == NONE);
-    u->addr   = inst.imm;
-    u->log_id = sim->log_count;
+    /* No hazards, so fill the row of the unit in the scoreboard */
+    unit = &next->units[unit_index];
+    unit->busy = true;
+    unit->Fi = Fi;
+    unit->Fj = Fj;
+    unit->Fk = Fk;
+    unit->Qj = find_writing_unit(sim, Fj);
+    unit->Qk = find_writing_unit(sim, Fk);
+    unit->Rj = (unit->Qj == NONE);      /* a source we don't use is ready */
+    unit->Rk = (unit->Qk == NONE);
+    unit->address = inst.imm;
+    unit->operands_read = false;
+    unit->inst_index = sim->trace_count;
 
-    if (Fi != NONE)
-        nxt->reg_result[Fi] = id;
+    if (Fi != NONE) {
+        next->reg_status[Fi] = unit_index;
+    }
 
-    /* traceinst log entry */
-    InstLog *log = &sim->log[sim->log_count++];
-    log->inst           = inst;
-    log->unit_id        = id;
-    log->cycle_issue    = sim->cycle;
-    log->cycle_read     = NONE;
-    log->cycle_exec_end = NONE;
-    log->cycle_write    = NONE;
+    /* Start a new line for traceinst.txt */
+    trace = &sim->trace[sim->trace_count];
+    trace->inst = inst;
+    trace->unit = unit_index;
+    trace->cycle_issue = sim->cycle;
+    sim->trace_count++;
 
-    /* pop the queue head in `next` */
-    nxt->iq.head = (nxt->iq.head + 1) % IQ_SIZE;
-    nxt->iq.count--;
+    remove_from_queue(next);
 }
 
-/* ---------------------------------------------------------------------- */
-/* Stage 3: Read operands - wait for RAW (and memory) hazards to clear    */
-/* ---------------------------------------------------------------------- */
+/* ---------------- Read Operands and Execute ---------------- */
 
-/* Memory ordering between LD/ST to the same address (our policy):
- *   LD waits for every earlier-issued ST  to that address to finish.
- *   ST waits for every earlier-issued LD or ST to that address to finish.
- * "Finish" = the unit is no longer busy, i.e. after its Write Result.
- * Two LDs to the same address may run in parallel. */
-static int memory_hazard(const Simulator *sim, const ProcState *s, int id)
+/* Checks if a LD or ST has to wait for an earlier LD or ST that uses the same
+   address and didn't finish yet. Two LDs don't have to wait for each other. */
+static bool has_memory_hazard(const Simulator *sim, const Unit *unit)
 {
-    const Unit *u = &s->units[id];
-
-    if (u->op != OP_LD && u->op != OP_ST)
-        return 0;
+    if (unit->type != OP_LD && unit->type != OP_ST) {
+        return false;
+    }
 
     for (int i = 0; i < sim->num_units; i++) {
-        const Unit *v = &s->units[i];
-        if (i == id || !v->busy || v->addr != u->addr)
-            continue;
-        if (v->op != OP_LD && v->op != OP_ST)
-            continue;
-        if (v->log_id >= u->log_id)          /* only earlier instructions */
-            continue;
-        if (u->op == OP_LD && v->op == OP_ST)
-            return 1;                        /* RAW through memory */
-        if (u->op == OP_ST)
-            return 1;                        /* WAR / WAW through memory */
-    }
-    return 0;
-}
+        const Unit *other = &sim->now.units[i];
 
-static void stage_read_operands(Simulator *sim)
-{
-    const ProcState *cur = &sim->cur;
-    ProcState *nxt = &sim->next;
-
-    for (int id = 0; id < sim->num_units; id++) {
-        const Unit *c = &cur->units[id];
-
-        if (!c->busy || c->stage != STAGE_WAIT_OPERANDS)
+        if (!other->busy) {
             continue;
-        if (!c->Rj || !c->Rk)                /* RAW hazard */
-            continue;
-        if (memory_hazard(sim, cur, id))
-            continue;
-
-        Unit *u = &nxt->units[id];
-        u->vj = (c->Fj != NONE) ? cur->regs[c->Fj] : 0.0f;
-        u->vk = (c->Fk != NONE) ? cur->regs[c->Fk] : 0.0f;
-
-        /* operands consumed -> Rj = Rk = No (as in the lecture) */
-        u->Rj = 0;
-        u->Rk = 0;
-
-        /* The operation itself. Floats follow IEEE (x/0 -> inf). */
-        switch (c->op) {
-        case OP_ADD:  u->result = u->vj + u->vk;                    break;
-        case OP_SUB:  u->result = u->vj - u->vk;                    break;
-        case OP_MULT: u->result = u->vj * u->vk;                    break;
-        case OP_DIV:  u->result = u->vj / u->vk;                    break;
-        case OP_LD:   u->result = u32_to_float(cur->mem[c->addr]);  break;
-        case OP_ST:   u->result = u->vk;   /* value to store */      break;
-        default:      u->result = 0.0f;                             break;
         }
-
-        /* Read-operands cycle is the first execution cycle. */
-        int delay = sim->cfg.delay[c->type];
-        if (delay < 1)
-            delay = 1;
-        u->stage    = STAGE_EXECUTING;
-        u->exec_end = sim->cycle + delay - 1;
-
-        sim->log[c->log_id].cycle_read     = sim->cycle;
-        sim->log[c->log_id].cycle_exec_end = u->exec_end;
+        if (other->type != OP_LD && other->type != OP_ST) {
+            continue;
+        }
+        if (other->address != unit->address) {
+            continue;
+        }
+        if (other->inst_index >= unit->inst_index) {
+            continue;       /* the same instruction or a later one */
+        }
+        if (unit->type == OP_ST || other->type == OP_ST) {
+            return true;
+        }
     }
+    return false;
 }
 
-/* ---------------------------------------------------------------------- */
-/* Stage 4: Write result - wait for WAR hazards, then write & free unit   */
-/* ---------------------------------------------------------------------- */
-
-/* WAR: some other unit still has to read the register we are about to
- * overwrite (its Fj/Fk == our Fi and its Rj/Rk is still Yes). */
-static int war_hazard(const Simulator *sim, const ProcState *s, int id)
+/* Every unit that has all its operands reads them and starts the execution.
+   Waits if an operand is not ready (RAW hazard) or for a memory hazard. */
+static void read_operands(Simulator *sim)
 {
-    int Fi = s->units[id].Fi;
+    State *now = &sim->now;
+    State *next = &sim->next;
 
-    if (Fi == NONE)
-        return 0;
     for (int i = 0; i < sim->num_units; i++) {
-        const Unit *f = &s->units[i];
-        if (i == id || !f->busy)
+        const Unit *unit = &now->units[i];
+        Unit *next_unit = &next->units[i];
+        InstTrace *trace;
+
+        if (!unit->busy || unit->operands_read) {
             continue;
-        if ((f->Fj == Fi && f->Rj) || (f->Fk == Fi && f->Rk))
-            return 1;
-    }
-    return 0;
-}
-
-static void stage_write_result(Simulator *sim)
-{
-    const ProcState *cur = &sim->cur;
-    ProcState *nxt = &sim->next;
-
-    for (int id = 0; id < sim->num_units; id++) {
-        const Unit *c = &cur->units[id];
-
-        if (!c->busy || c->stage != STAGE_EXECUTING)
-            continue;
-        if (sim->cycle <= c->exec_end)       /* still executing */
-            continue;
-        if (war_hazard(sim, cur, id))
-            continue;
-
-        if (c->op == OP_ST) {
-            nxt->mem[c->addr] = float_to_u32(c->result);
-        } else if (c->Fi != NONE) {
-            nxt->regs[c->Fi] = c->result;
-            if (nxt->reg_result[c->Fi] == id)
-                nxt->reg_result[c->Fi] = NONE;
-
-            /* broadcast: every unit waiting for us now has its operand */
-            for (int i = 0; i < sim->num_units; i++) {
-                Unit *f = &nxt->units[i];
-                if (f->Qj == id) { f->Qj = NONE; f->Rj = 1; }
-                if (f->Qk == id) { f->Qk = NONE; f->Rk = 1; }
-            }
         }
 
-        sim->log[c->log_id].cycle_write = sim->cycle;
-        reset_unit(&nxt->units[id]);
+        /* RAW hazard */
+        if (!unit->Rj || !unit->Rk) {
+            continue;
+        }
+
+        if (has_memory_hazard(sim, unit)) {
+            continue;
+        }
+
+        /* We calculate the result now, but it is written to the register or
+           to the memory only in the Write Result stage */
+        if (unit->type == OP_LD) {
+            next_unit->result = bits_to_float(now->memory[unit->address]);
+        }
+        else if (unit->type == OP_ST) {
+            next_unit->result = now->registers[unit->Fk];
+        }
+        else {
+            next_unit->result = calculate(unit->type,
+                                          now->registers[unit->Fj],
+                                          now->registers[unit->Fk]);
+        }
+
+        /* This cycle is also the first cycle of the execution */
+        next_unit->exec_end = sim->cycle + sim->config.delay[unit->type] - 1;
+        next_unit->operands_read = true;
+        next_unit->Rj = false;
+        next_unit->Rk = false;
+
+        trace = &sim->trace[unit->inst_index];
+        trace->cycle_read = sim->cycle;
+        trace->cycle_exec_end = next_unit->exec_end;
     }
 }
 
-/* ---------------------------------------------------------------------- */
-/* Main loop                                                              */
-/* ---------------------------------------------------------------------- */
+/* ---------------- Write Result ---------------- */
 
-int sim_step(Simulator *sim, FILE *traceunit_fp)
+/* Checks if another unit still needs to read the old value of the register
+   that this unit wants to write */
+static bool has_war_hazard(const Simulator *sim, const Unit *unit)
 {
-    /* traceunit shows the state at the START of the cycle */
-    if (traceunit_fp != NULL)
-        write_traceunit_line(traceunit_fp, sim, sim->cycle);
+    if (unit->Fi == NONE) {
+        return false;       /* ST doesn't write a register */
+    }
 
-    sim->next = sim->cur;
+    for (int i = 0; i < sim->num_units; i++) {
+        const Unit *other = &sim->now.units[i];
 
-    stage_fetch(sim);
-    stage_issue(sim);
-    stage_read_operands(sim);
-    stage_write_result(sim);
-
-    sim->cur = sim->next;
-    sim->cycle++;
-
-    /* Finished when issuing is over and every unit is free. Issuing is
-     * over after HALT, or if memory ran out without a HALT. */
-    const ProcState *s = &sim->cur;
-    int issue_done = s->halt_reached || (s->fetch_stopped && s->iq.count == 0);
-    return !(issue_done && !any_unit_busy(sim, s));
+        if (!other->busy) {
+            continue;
+        }
+        if (other->Fj == unit->Fi && other->Rj) {
+            return true;
+        }
+        if (other->Fk == unit->Fi && other->Rk) {
+            return true;
+        }
+    }
+    return false;
 }
 
-void sim_run(Simulator *sim, FILE *traceunit_fp)
+/* Tells all the units that wait for this unit that their operand is ready */
+static void wake_up_waiting_units(Simulator *sim, int finished_unit)
 {
-    while (sim_step(sim, traceunit_fp)) {
-        if (sim->cycle >= MAX_CYCLES) {
-            fprintf(stderr, "Error: simulation did not finish after %d cycles\n",
-                    MAX_CYCLES);
-            break;
+    for (int i = 0; i < sim->num_units; i++) {
+        Unit *unit = &sim->next.units[i];
+
+        if (!unit->busy) {
+            continue;
         }
+        if (unit->Qj == finished_unit) {
+            unit->Qj = NONE;
+            unit->Rj = true;
+        }
+        if (unit->Qk == finished_unit) {
+            unit->Qk = NONE;
+            unit->Rk = true;
+        }
+    }
+}
+
+/* Every unit that finished its execution writes the result and becomes free.
+   Waits if there is a WAR hazard. */
+static void write_result(Simulator *sim)
+{
+    State *now = &sim->now;
+    State *next = &sim->next;
+
+    for (int i = 0; i < sim->num_units; i++) {
+        const Unit *unit = &now->units[i];
+
+        if (!unit->busy || !unit->operands_read) {
+            continue;
+        }
+        if (sim->cycle <= unit->exec_end) {
+            continue;       /* still executing */
+        }
+        if (has_war_hazard(sim, unit)) {
+            continue;
+        }
+
+        if (unit->type == OP_ST) {
+            next->memory[unit->address] = float_to_bits(unit->result);
+        }
+        else {
+            next->registers[unit->Fi] = unit->result;
+            next->reg_status[unit->Fi] = NONE;
+            wake_up_waiting_units(sim, i);
+        }
+
+        next->units[i].busy = false;
+        sim->trace[unit->inst_index].cycle_write = sim->cycle;
+    }
+}
+
+/* ---------------- Main loop ---------------- */
+
+/* The run is over when there is nothing left to issue and no unit is busy */
+static bool is_finished(const Simulator *sim)
+{
+    const State *now = &sim->now;
+
+    for (int i = 0; i < sim->num_units; i++) {
+        if (now->units[i].busy) {
+            return false;
+        }
+    }
+
+    if (now->issue_done) {
+        return true;
+    }
+
+    /* A program without HALT ends when the memory ends */
+    return now->fetch_done && now->queue_count == 0;
+}
+
+void run_simulator(Simulator *sim, FILE *traceunit_file)
+{
+    while (!is_finished(sim)) {
+        /* traceunit.txt shows the state at the beginning of the cycle */
+        write_traceunit_line(traceunit_file, sim);
+
+        sim->next = sim->now;
+
+        /* write_result must be after issue. If an instruction is issued in the
+           same cycle that the unit it waits for writes its result, then
+           write_result has to wake it up too. */
+        fetch(sim);
+        issue(sim);
+        read_operands(sim);
+        write_result(sim);
+
+        sim->now = sim->next;
+        sim->cycle++;
     }
 }

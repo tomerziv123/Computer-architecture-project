@@ -63,8 +63,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="main.c" />
-    <ClCompile Include="io.c" />
+    <ClCompile Include="input.c" />
+    <ClCompile Include="instruction.c" />
     <ClCompile Include="scoreboard.c" />
+    <ClCompile Include="output.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="sim.h" />

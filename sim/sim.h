@@ -1,274 +1,164 @@
 /*
- * sim.h - Shared definitions for the Scoreboard simulator project
- * Computer Architecture, Semester A 5787 (2026-27)
- *
- * This header is the "contract" between the two parts of the project:
- *   [A] scoreboard.c  - the pipeline engine (fetch / issue / read operands /
- *                       execute / write result)
- *   [B] io.c, main.c  - file parsing, instruction decoding, float<->hex
- *                       conversions, and writing all output files
- *
- * Change this file only after both partners agree.
- *
- * =========================================================================
- * CYCLE SEMANTICS (verified against the course example files)
- * =========================================================================
- * The simulator keeps two copies of the processor state: `cur` and `next`.
- *   - At the start of cycle t: next = cur.
- *   - Every stage makes its DECISIONS by reading `cur` only, and writes its
- *     CHANGES into `next` only.
- *   - At the end of cycle t: cur = next.
- * So anything that happens in cycle t is visible to the rest of the
- * processor only from cycle t+1. Examples from example_081126:
- *   - LD0 writes F3 in cycle 9  -> ADD0 reads operands in cycle 10.
- *   - ADD0 is issued in cycle 2 -> traceunit shows ADD0 busy from cycle 3.
- *   - A unit freed by Write Result in cycle t can be re-issued in cycle t+1.
- *
- * Stage order inside sim_step() (matters only for writes into `next`):
- *   1. fetch         - cur.iq not full and not stopped -> push 1 instr to next.iq
- *   2. issue         - head of cur.iq; needs a free unit of the right type
- *                      (structural) and no pending writer of DST (WAW)
- *   3. read operands - Rj && Rk in cur (RAW) and no memory hazard
- *   4. execute       - nothing to do per cycle: exec_end is computed at RO
- *   5. write result  - cycle > exec_end and no WAR hazard. Runs LAST so its
- *                      broadcast (clear Qj/Qk, set Rj/Rk) also reaches a unit
- *                      that was issued in this same cycle.
- *
- * Timing per instruction (from the project spec):
- *   read_operands cycle = first execution cycle
- *   exec_end            = read_operands + delay - 1
- *   write_result        = exec_end + 1 (at the earliest; may wait for WAR)
- *
- * Fetch: cycle 0 fetches pc=0. Issue starts from cycle 1.
- * HALT:  after HALT is fetched, fetching stops. When HALT reaches the head
- *        of the queue, issuing stops. The simulation ends when HALT was
- *        reached and no unit is busy. HALT is not written to traceinst.
- *
- * Rj / Rk (as in the lecture and in the example traceunit):
- *   Yes = operand ready and not yet read; No = waiting for producer, OR
- *   already read (after the Read Operands cycle both become No).
- *   A source that the opcode does not use: F = -1, Q = -1, R = Yes
- *   internally (so it never blocks). How it is PRINTED is decided in io.c.
- *
- * Field mapping: DST -> Fi, SRC0 -> Fj, SRC1 -> Fk.
- *   LD : Fi=DST, Fj=-1,  Fk=-1
- *   ST : Fi=-1,  Fj=-1,  Fk=SRC1   (MEM[IMM] = F[SRC1])
- *
- * Memory hazards (PROPOSED - not covered by the example, document it!):
- *   A LD may not do Read Operands while an earlier-issued ST to the same
- *   address is still busy. A ST may not do Read Operands while an
- *   earlier-issued LD or ST to the same address is still busy.
- *   LD reads memory in its Read Operands cycle; ST writes memory in its
- *   Write Result cycle.
- * =========================================================================
+ * sim.h
+ * Constants, data structures and function declarations of the
+ * scoreboard simulator. All the .c files include this file.
  */
 
 #ifndef SIM_H
 #define SIM_H
 
-#define _CRT_SECURE_NO_WARNINGS /* allow fopen/sscanf in Visual Studio */
+/* Visual Studio blocks fopen and sscanf without this line.
+   It must come before the #include lines. */
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 
-/* ---------------------------------------------------------------------- */
-/* Constants                                                              */
-/* ---------------------------------------------------------------------- */
+/* ---------------- Constants ---------------- */
 
-#define NUM_REGS            16      /* F0..F15                            */
-#define MEM_SIZE            4096    /* words of 32 bits                   */
-#define IQ_SIZE             16      /* instruction queue capacity         */
-#define MAX_UNITS_PER_TYPE  64      /* upper bound on *_nr_units in cfg   */
-#define MAX_INSTRUCTIONS    MEM_SIZE/* no branches -> each pc issues once */
-#define UNIT_NAME_LEN       16      /* e.g. "ADD0", "MUL12"               */
+#define NUM_REGISTERS       16      /* F0 - F15 */
+#define MEMORY_SIZE         4096    /* number of 32 bit words */
+#define QUEUE_SIZE          16      /* size of the instruction queue */
+#define MAX_UNITS_PER_TYPE  64      /* the most units we allow of one type */
+#define MAX_NAME_LENGTH     16      /* enough for names like "MUL12" */
 
-#define NONE                (-1)    /* "no register" / "no unit"          */
+/* Used when there is no register or no unit */
+#define NONE                (-1)
 
-/* Opcodes - values as encoded in bits 27..24 */
-typedef enum {
-    OP_LD   = 0,
-    OP_ST   = 1,
-    OP_ADD  = 2,
-    OP_SUB  = 3,
-    OP_MULT = 4,
-    OP_DIV  = 5,
-    OP_HALT = 6
-} Opcode;
+/* The opcodes, with the numbers from the project instructions */
+#define OP_LD               0
+#define OP_ST               1
+#define OP_ADD              2
+#define OP_SUB              3
+#define OP_MULT             4
+#define OP_DIV              5
+#define OP_HALT             6
 
-/* Functional unit types. Order defines the order units are stored in
- * the flat units[] array, and indexes cfg arrays. */
-typedef enum {
-    UT_ADD = 0,
-    UT_SUB,
-    UT_MUL,
-    UT_DIV,
-    UT_LD,
-    UT_ST,
-    NUM_UNIT_TYPES
-} UnitType;
+/* Every opcode except HALT has its own type of unit (LD units, ST units,
+   ADD units...), so we use the opcode as the unit type too. */
+#define NUM_UNIT_TYPES      6
+#define MAX_UNITS           (NUM_UNIT_TYPES * MAX_UNITS_PER_TYPE)
 
-/* Where an instruction currently is inside its functional unit */
-typedef enum {
-    STAGE_IDLE = 0,     /* unit not busy                                  */
-    STAGE_WAIT_OPERANDS,/* issued, waiting for RAW / memory hazards       */
-    STAGE_EXECUTING,    /* operands read; done after exec_end             */
-    /* after exec_end the unit waits in STAGE_EXECUTING until it may
-     * write (no WAR hazard). Write Result frees the unit.                */
-} Stage;
+/* ---------------- Data structures ---------------- */
 
-/* ---------------------------------------------------------------------- */
-/* Configuration (cfg.txt)                                     [B fills]  */
-/* ---------------------------------------------------------------------- */
-
+/* The values from cfg.txt.
+   Example: num_units[OP_ADD] is add_nr_units, delay[OP_ADD] is add_delay. */
 typedef struct {
-    int  nr_units[NUM_UNIT_TYPES];      /* indexed by UnitType            */
-    int  delay[NUM_UNIT_TYPES];         /* indexed by UnitType            */
-    char trace_unit[UNIT_NAME_LEN];     /* e.g. "ADD0"                    */
+    int  num_units[NUM_UNIT_TYPES];
+    int  delay[NUM_UNIT_TYPES];
+    char trace_unit[MAX_NAME_LENGTH];   /* for example "ADD0" */
 } Config;
 
-/* ---------------------------------------------------------------------- */
-/* Decoded instruction                                                    */
-/* ---------------------------------------------------------------------- */
-
+/* One instruction, after we split it into its fields */
 typedef struct {
-    uint32_t raw;       /* 32-bit encoding, printed as %08x in traceinst  */
-    int      pc;        /* word address it was fetched from               */
-    Opcode   opcode;    /* bits 27..24                                    */
-    int      dst;       /* bits 23..20                                    */
-    int      src0;      /* bits 19..16                                    */
-    int      src1;      /* bits 15..12                                    */
-    int      imm;       /* bits 11..0 (memory address for LD/ST)          */
+    uint32_t code;      /* the original 32 bits from the memory */
+    int      pc;
+    int      opcode;
+    int      dst;
+    int      src0;
+    int      src1;
+    int      imm;       /* the memory address in LD and ST */
 } Instruction;
 
-/* ---------------------------------------------------------------------- */
-/* Instruction queue - circular buffer                                    */
-/* ---------------------------------------------------------------------- */
-
+/* One functional unit = one row in the scoreboard table */
 typedef struct {
-    Instruction entries[IQ_SIZE];
-    int head;           /* index of oldest instruction                    */
-    int count;          /* number of valid entries                        */
-} InstQueue;
+    char  name[MAX_NAME_LENGTH];    /* for example "ADD0" */
+    int   type;                     /* OP_LD, OP_ST, OP_ADD ... */
 
-/* ---------------------------------------------------------------------- */
-/* Per-instruction log, one entry per issued instruction (traceinst)      */
-/* ---------------------------------------------------------------------- */
+    /* The fields we learned in class */
+    bool  busy;
+    int   Fi;           /* destination register, or NONE */
+    int   Fj;           /* first source register, or NONE */
+    int   Fk;           /* second source register, or NONE */
+    int   Qj;           /* the unit that will write Fj, or NONE */
+    int   Qk;           /* the unit that will write Fk, or NONE */
+    bool  Rj;           /* true = Fj is ready and was not read yet */
+    bool  Rk;           /* true = Fk is ready and was not read yet */
 
-typedef struct {
-    Instruction inst;
-    int unit_id;            /* global unit id (index into units[])        */
-    int cycle_issue;
-    int cycle_read;         /* read operands = first execution cycle      */
-    int cycle_exec_end;     /* last execution cycle                       */
-    int cycle_write;        /* write result cycle (also for ST)           */
-} InstLog;
-
-/* ---------------------------------------------------------------------- */
-/* Functional unit status - one row of the scoreboard                     */
-/* ---------------------------------------------------------------------- */
-
-typedef struct {
-    /* static identity - set once in sim_init()                          */
-    UnitType type;
-    int      index;         /* number within its type: ADD0, ADD1, ...    */
-
-    /* scoreboard fields (as in the lecture)                              */
-    int      busy;          /* 0 / 1                                      */
-    Opcode   op;
-    int      Fi;            /* destination register or NONE               */
-    int      Fj, Fk;        /* source registers or NONE                   */
-    int      Qj, Qk;        /* global id of producing unit, or NONE       */
-    int      Rj, Rk;        /* 1 = Yes, 0 = No                            */
-
-    /* simulator bookkeeping                                              */
-    Stage    stage;
-    int      log_id;        /* index into Simulator.log (= issue order)   */
-    int      addr;          /* memory address (LD/ST), = imm              */
-    int      exec_end;      /* cycle in which execution ends              */
-    float    vj, vk;        /* operand values captured at Read Operands   */
-    float    result;        /* value to write in Write Result             */
+    /* More fields that we need for the simulation */
+    int   inst_index;       /* index of the instruction in the trace array.
+                               a smaller index means it was issued earlier */
+    int   address;          /* memory address (only for LD and ST) */
+    bool  operands_read;    /* true after the Read Operands stage */
+    int   exec_end;         /* the last cycle of the execution */
+    float result;           /* the value to write in Write Result */
 } Unit;
 
-/* ---------------------------------------------------------------------- */
-/* Processor state - everything that is double-buffered (cur / next)      */
-/* ---------------------------------------------------------------------- */
-
+/* Everything that can change from one clock cycle to the next one */
 typedef struct {
-    Unit      units[NUM_UNIT_TYPES * MAX_UNITS_PER_TYPE];
-    int       reg_result[NUM_REGS]; /* register result status: unit id
-                                       that will write Fi, or NONE        */
-    float     regs[NUM_REGS];       /* F0..F15                            */
-    uint32_t  mem[MEM_SIZE];        /* main memory (instructions + data)  */
-    InstQueue iq;
-    int       fetch_pc;             /* next pc to fetch                   */
-    int       fetch_stopped;        /* HALT fetched or pc out of memory   */
-    int       halt_reached;         /* HALT at queue head -> stop issue   */
-} ProcState;
+    Unit        units[MAX_UNITS];
 
-/* ---------------------------------------------------------------------- */
-/* The whole simulator                                                    */
-/* ---------------------------------------------------------------------- */
+    float       registers[NUM_REGISTERS];
+    int         reg_status[NUM_REGISTERS];  /* the unit that is going to write
+                                               this register, or NONE */
+    uint32_t    memory[MEMORY_SIZE];
 
+    Instruction queue[QUEUE_SIZE];          /* queue[0] is the oldest */
+    int         queue_count;                /* how many are in the queue */
+
+    int         pc;             /* the next instruction to fetch */
+    bool        fetch_done;     /* true after we fetched HALT */
+    bool        issue_done;     /* true after HALT got to the queue head */
+} State;
+
+/* One line of traceinst.txt */
 typedef struct {
-    Config    cfg;
-    int       num_units;            /* total units actually configured    */
-    int       trace_unit_id;        /* global id of cfg.trace_unit        */
-    ProcState cur, next;
-    InstLog   log[MAX_INSTRUCTIONS];/* in issue order                     */
-    int       log_count;
-    int       cycle;                /* current clock cycle, starts at 0   */
+    Instruction inst;
+    int unit;               /* index in the units array */
+    int cycle_issue;
+    int cycle_read;
+    int cycle_exec_end;
+    int cycle_write;
+} InstTrace;
+
+/* The whole simulator.
+   In every cycle we look only at "now" and write the changes only to "next".
+   At the end of the cycle we copy next into now. This way a change that was
+   made in cycle t is seen by the other units only in cycle t+1, like in
+   real hardware. */
+typedef struct {
+    Config    config;
+    int       num_units;            /* how many units we have in total */
+    int       cycle;
+
+    State     now;
+    State     next;
+
+    /* There are no jumps, so every instruction runs at most once and
+       MEMORY_SIZE lines are always enough */
+    InstTrace trace[MEMORY_SIZE];
+    int       trace_count;
 } Simulator;
 
-/* ====================================================================== */
-/* [B] io.c - files, decoding and conversions                             */
-/* ====================================================================== */
+/* ---------------- input.c ---------------- */
 
-/* Parse cfg.txt ("key = value" lines). Returns 0 on success.            */
-int  load_config(const char *path, Config *cfg);
+/* Both functions return true if the file was read successfully */
+bool read_config(const char *file_name, Config *config);
+bool read_memory(const char *file_name, uint32_t memory[]);
 
-/* Read memin.txt into mem[]; missing lines are zero. Returns 0 on success.*/
-int  load_memory(const char *path, uint32_t mem[MEM_SIZE]);
+/* ---------------- instruction.c ---------------- */
 
-/* Split a 32-bit word into its fields.                                   */
-Instruction decode_instruction(uint32_t raw, int pc);
+Instruction decode_instruction(uint32_t code, int pc);
+float       calculate(int opcode, float a, float b);
+float       bits_to_float(uint32_t bits);
+uint32_t    float_to_bits(float number);
 
-/* Reinterpret bits as IEEE-754 single precision and back (memcpy).      */
-float    u32_to_float(uint32_t bits);
-uint32_t float_to_u32(float value);
+/* ---------------- scoreboard.c ---------------- */
 
-/* Unit name strings: "ADD", "SUB", "MUL", "DIV", "LD", "ST".             */
-const char *unit_type_name(UnitType type);
+void init_simulator(Simulator *sim);
+void run_simulator(Simulator *sim, FILE *traceunit_file);
 
-/* Writes e.g. "MUL1" into buf. buf must hold UNIT_NAME_LEN chars.       */
-void unit_name(const Unit *u, char *buf);
+/* ---------------- output.c ---------------- */
 
-/* Opcode -> unit type (HALT has no unit; returns NUM_UNIT_TYPES).       */
-UnitType opcode_to_unit_type(Opcode op);
+/* These functions return true if the file was written successfully */
+bool write_memout(const char *file_name, const uint32_t memory[]);
+bool write_regout(const char *file_name, const float registers[]);
+bool write_traceinst(const char *file_name, const Simulator *sim);
 
-/* Output files, written at the end of the run (%08x, %f, ...).          */
-int  write_memout(const char *path, const uint32_t mem[MEM_SIZE]);
-int  write_regout(const char *path, const float regs[NUM_REGS]);
-int  write_traceinst(const char *path, const Simulator *sim);
+/* Writes one line to traceunit.txt, if the traced unit is busy */
+void write_traceunit_line(FILE *file, const Simulator *sim);
 
-/* One traceunit line for the given cycle ("cycle unit Fi Fj Fk Qj Qk Rj Rk").
- * Called by the engine once EVERY cycle, before any stage runs, so it
- * prints the state at the START of the cycle (sim->cur). The function
- * itself prints nothing if the traced unit is not busy (or not found).  */
-void write_traceunit_line(FILE *fp, const Simulator *sim, int cycle);
-
-/* ====================================================================== */
-/* [A] scoreboard.c - the engine                                          */
-/* ====================================================================== */
-
-/* Build the units[] array from cfg, set regs[i] = (float)i, copy memory,
- * find the trace unit id. Returns 0 on success.                          */
-int  sim_init(Simulator *sim, const Config *cfg, const uint32_t mem[MEM_SIZE]);
-
-/* Simulate one clock cycle (sim->cycle). Returns 1 while the program is
- * still running, 0 when finished.                                        */
-int  sim_step(Simulator *sim, FILE *traceunit_fp);
-
-/* Run until finished.                                                    */
-void sim_run(Simulator *sim, FILE *traceunit_fp);
-
-#endif /* SIM_H */
+#endif

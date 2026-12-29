@@ -1,24 +1,29 @@
 # Tests
 
-Every folder holds the inputs (`cfg.txt`, `memin.txt`), the program source (`prog.asm`, not in `example`)
-and the expected outputs (`memout.txt`, `regout.txt`, `traceinst.txt`, `traceunit.txt`).
-
-- `memin.txt` is built from `prog.asm`: `python tools/asm.py tests/test1/prog.asm tests/test1/memin.txt`
-- Run everything (Windows, after Build Solution): `tests\run_tests.bat` (exact `fc /b` comparison, PASS/FAIL per folder)
-- `unit/test_io.c` tests `io.c` alone (no engine): it rebuilds the example's state by hand and prints the four files.
-
-**How the expected outputs were produced.** The timing tables below were worked out **by hand** from the
-cycle rules, before running the simulator. Only then was `sim.exe` run and compared; it matched on the first
-run. As a third, independent check, `tools/refsim.py` (a separate Python model) also matches all folders.
+Every test folder has the input files (`cfg.txt`, `memin.txt`), the program (`prog.asm`) and the
+expected output files (`memout.txt`, `regout.txt`, `traceinst.txt`, `traceunit.txt`).
+The `example` folder is the example from the course website, so it has no `prog.asm`.
 
 | Folder | What it checks |
 |--------|----------------|
-| `example` | The course example (`example_081126`), unchanged |
-| `test1` | Register hazards: structural (1 LD), RAW chains, **WAR** that delays Write Result, **WAW** that delays Issue. traceunit on `ADD0` (the unit stalled by WAR) |
-| `test2` | Memory hazards: WAR / RAW / WAW through memory to the same address, independent addresses in parallel, 2 ST units (structural). traceunit on `ST0` (shows `-` for the unused Fi/Fj) |
-| `test3` | Long structural stall (DIV delay 20) that fills the 16-entry queue and wraps the circular buffer, 20 instructions, 16 back-to-back ADDs on one unit, `sub_nr_units = 0` (legal, no SUB in the program). traceunit on `DIV0` across two instructions |
+| `example` | The example from the course website, unchanged |
+| `test1` | Register hazards: structural (only one LD unit), RAW, WAR that delays Write Result, WAW that delays Issue |
+| `test2` | Memory hazards: LD and ST to the same address in every order, and different addresses in parallel |
+| `test3` | A long DIV (20 cycles) that fills the instruction queue, 16 ADDs in a row on one unit, and 0 SUB units |
 
-## Cycle rules used
+How to run:
+
+- All the tests: build the solution and run `tests\run_tests.bat`. It compares every output file with the
+  expected one and prints PASS or FAIL.
+- To build `memin.txt` from a program: `python tools/asm.py tests/test1/prog.asm tests/test1/memin.txt`
+- `tools/refsim.py` is a second version of the simulator in Python. `python tools/refsim.py tests/test1`
+  checks that it gives the same output files.
+- `unit/test_io.c` has small tests for reading the input files, decoding, and the float conversions.
+
+The expected timing of every test was calculated in the tables below from the rules of the algorithm,
+and then compared with the output of the simulator.
+
+## The timing rules
 
 - A change made in cycle *t* is seen by the rest of the processor from cycle *t+1*.
 - pc *k* is fetched in cycle *k* (while the queue has room); Issue is in order, one per cycle, from cycle 1.
@@ -30,7 +35,7 @@ run. As a third, independent check, `tools/refsim.py` (a separate Python model) 
   LD reads memory in its RO cycle, ST writes memory in its WR cycle.
 - traceunit prints the state at the **start** of a cycle: a unit is shown from Issue+1 to WR (inclusive).
 
-## test1 — register hazards
+## test1 - register hazards
 
 Config: ADD 1×2, SUB 1×2, MUL 2×6, DIV 1×10, LD 1×2, ST 1×2 (units × delay).
 
@@ -46,7 +51,7 @@ Config: ADD 1×2, SUB 1×2, MUL 2×6, DIV 1×10, LD 1×2, ST 1×2 (units × dela
 
 Values: F0 = 3·4 = 12, F8 = 2−3 = −1, F6 = −1+3 = 2, F10 = 1·1 = 1 (the DIV's 6 is overwritten). No stores, so memout = memin.
 
-## test2 — memory hazards
+## test2 - memory hazards
 
 Config: ADD/SUB/MUL/DIV 1×1, LD 2×3, ST 2×2. MEM[20] = 1.5, MEM[22] = −4.0.
 
@@ -63,7 +68,7 @@ Config: ADD/SUB/MUL/DIV 1×1, LD 2×3, ST 2×2. MEM[20] = 1.5, MEM[22] = −4.0.
 Values: F1 = 1.5, F3 = 2.0, F4 = 3.5, F5 = −4.0; MEM[20] = 3.5, MEM[21] = 3.5.
 traceunit `ST0`: Fi and Fj are unused (printed `-`), an unused source counts as ready (Rj = Yes until RO).
 
-## test3 — structural stall, full queue, long program
+## test3 - structural stall, full queue, long program
 
 Config: ADD 1×1, **SUB 0**, MUL 1×3, DIV 1×20, LD 1×1, ST 1×1.
 
@@ -75,5 +80,5 @@ Config: ADD 1×1, **SUB 0**, MUL 1×3, DIV 1×20, LD 1×1, ST 1×1.
 | 18 | ST 100, F5 | ST0 | 70 | 72 | 72 | 73 | RAW F5: last ADD writes at 71 |
 
 Values: F1 = 0.5, F3 = 3, F5 = 5 + 16·0.5 = 13; MEM[100] = 13.0.
-The ADDs and the ST pass through the queue after it wrapped around, so a bug in the circular buffer would
-change the instruction order and the output.
+The queue is full while the second DIV waits, so a bug in the queue would change the order of the
+instructions and the output.
